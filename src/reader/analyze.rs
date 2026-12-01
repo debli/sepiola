@@ -555,6 +555,7 @@ mod tests {
             title: None,
             author: None,
             is_pdf: false,
+            toc: Vec::new(),
             chapters: vec![Chapter {
                 title: "One".to_string(),
                 text: text.to_string(),

@@ -26,6 +26,8 @@ rawloader = "0.37"
 zip = { version = "2", default-features = false, features = ["deflate"] }
 quick-xml = "0.36"
 pdf-extract = "0.7"
+# PDF 书签目录（Outlines）提取（与 pdf-extract 同版本，避免重复编译）。
+lopdf = "0.34"
 encoding_rs = "0.8"
 # MOBI/AZW3 正文解压（M44）：纯 Rust PalmDOC / HUFF-CDIC 解码。
 mobi = "0.8"

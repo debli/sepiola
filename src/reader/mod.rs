@@ -100,12 +100,25 @@ pub struct StyleSpan {
     pub style: TextStyle,
 }
 
+/// 目录条目：标题 + 跳转目标章 + 层级（1 为顶级）。
+/// 仅当书籍自带真实目录（如 PDF 书签）时填充；此时目录面板显示这些条目，
+/// 而不是逐章（逐页）罗列。
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TocEntry {
+    pub title: String,
+    /// `BookDocument::chapters` 的下标。
+    pub chapter: usize,
+    pub level: usize,
+}
+
 /// 解析后的整本书。
 #[derive(Clone, Debug, Default)]
 pub struct BookDocument {
     pub title: Option<String>,
     pub author: Option<String>,
     pub chapters: Vec<Chapter>,
+    /// 书籍自带的章节目录（PDF 书签等）；为空时界面退回按章节列表显示目录。
+    pub toc: Vec<TocEntry>,
     /// PDF 文档：界面用页面渲染模式显示，文本层仅供 AI 分析。
     pub is_pdf: bool,
 }

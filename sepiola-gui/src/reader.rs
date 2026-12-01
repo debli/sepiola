@@ -526,7 +526,7 @@ impl SepiolaApp {
     }
 
     /// PDF 页面渲染工作线程：串行处理渲染请求，避免并发拉起多个 mutool。
-    fn spawn_pdf_worker(
+    pub(crate) fn spawn_pdf_worker(
         path: PathBuf,
         cache_dir: PathBuf,
     ) -> (
@@ -2263,6 +2263,27 @@ impl SepiolaApp {
                             .max_height(list_height)
                             .auto_shrink([false, false])
                             .show(ui, |ui| {
+                                if !document.toc.is_empty() {
+                                    // 书籍自带目录（PDF 书签）：按层级缩进列出，
+                                    // 当前页所属的最后一个条目高亮。
+                                    let current = self.library.reader.chapter;
+                                    let active = document
+                                        .toc
+                                        .iter()
+                                        .rposition(|entry| entry.chapter <= current);
+                                    for (index, entry) in document.toc.iter().enumerate() {
+                                        let indent = "    ".repeat(entry.level.saturating_sub(1));
+                                        let label = format!("{indent}{}", entry.title);
+                                        let selected = Some(index) == active;
+                                        if pointing_hand(ui.selectable_label(selected, label))
+                                            .clicked()
+                                        {
+                                            *jump = Some(entry.chapter);
+                                            close = true;
+                                        }
+                                    }
+                                    return;
+                                }
                                 for (index, item) in document.chapters.iter().enumerate() {
                                     // 目录标题已含章节号（如 Chapter 55）时不再加前缀，
                                     // 否则会与前置内容的文档序号混在一起造成编号错位。

@@ -2302,6 +2302,7 @@ mod tests {
                             }
                         })
                         .collect(),
+                    ..Default::default()
                 }],
             })),
         );
@@ -2468,6 +2469,237 @@ mod tests {
         assert_eq!(app.library.reader.notice, "PDF 页面渲染线程已退出");
     }
 
+    /// 端到端回归：真实 PDF 打开后，worker 线程必须把正文页文字层送达到
+    /// `pdf_text`——文字层缺失时选区覆盖层会整体失效（无法框选文本）。
+    #[test]
+    fn real_pdf_worker_delivers_text_layer() {
+        use std::path::PathBuf;
+        let path = PathBuf::from(
+            "/home/neu/Downloads/Architecture of a Database System (Joseph M. Hellerstein, Michael Stonebraker etc.) (z-library.sk, 1lib.sk, z-lib.sk).pdf",
+        );
+        if !path.exists() {
+            eprintln!("skip: sample pdf missing");
+            return;
+        }
+        let ctx = egui::Context::default();
+        let mut app = SepiolaApp::new(&eframe::CreationContext::_new_kittest(ctx.clone()));
+        app.library.root.clear();
+        app.library.reader = crate::reader::ReaderState::default();
+        let document = Arc::new(sepiola::reader::BookDocument::open(&path).expect("open pdf"));
+        let cache = std::env::temp_dir().join(format!("sepiola-e2e-pdf-{}", std::process::id()));
+        let (sender, receiver) = SepiolaApp::spawn_pdf_worker(path.clone(), cache.clone());
+        let reader = &mut app.library.reader;
+        reader.rel = Some("book.pdf".into());
+        reader.title = "book".into();
+        reader.pdf_path = Some(path.clone());
+        reader.pdf_sender = sender;
+        reader.pdf_receiver = receiver;
+        reader.document = Some(document);
+        reader.pdf_has_text = true;
+        reader.pdf_page_pt = Some((414.0, 639.0));
+        reader.chapter = 14;
+        let reader_viewport = egui::ViewportId::from_hash_of("reader_window");
+        let mut time = 0.0;
+        let mut delivered = false;
+        for iteration in 0..120 {
+            let mut input = egui::RawInput::default();
+            input.screen_rect = Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(900.0, 720.0),
+            ));
+            input.viewport_id = reader_viewport;
+            input.viewports.insert(
+                reader_viewport,
+                egui::ViewportInfo {
+                    parent: Some(egui::ViewportId::ROOT),
+                    native_pixels_per_point: Some(1.0),
+                    ..Default::default()
+                },
+            );
+            input.time = Some(time);
+            time += 0.1;
+            let mut output = ctx.run_ui(input, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| app.reader_ui(ui));
+            });
+            output.textures_delta.clear();
+            app.poll_pdf_pages();
+            // 滚到第 15 页（章节 14）：模拟用户翻到有文字的正文页。
+            if iteration >= 8 {
+                let mut wheel = egui::RawInput::default();
+                wheel.screen_rect = Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(900.0, 720.0),
+                ));
+                wheel.viewport_id = reader_viewport;
+                wheel.viewports.insert(
+                    reader_viewport,
+                    egui::ViewportInfo {
+                        parent: Some(egui::ViewportId::ROOT),
+                        native_pixels_per_point: Some(1.0),
+                        ..Default::default()
+                    },
+                );
+                wheel.events = vec![
+                    egui::Event::PointerMoved(egui::pos2(450.0, 360.0)),
+                    egui::Event::MouseWheel {
+                        unit: egui::MouseWheelUnit::Point,
+                        delta: egui::vec2(0.0, -600.0),
+                        phase: egui::TouchPhase::Move,
+                        source: egui::MouseWheelSource::Wheel,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ];
+                wheel.time = Some(time);
+                time += 0.1;
+                let mut output = ctx.run_ui(wheel, |ui| {
+                    egui::CentralPanel::default().show(ui, |ui| app.reader_ui(ui));
+                });
+                output.textures_delta.clear();
+            }
+            let text = app.library.reader.pdf_text.get(&14);
+            if text
+                .as_ref()
+                .map(|slot| slot.as_ref().is_some_and(|page| !page.lines.is_empty()))
+                .unwrap_or(false)
+            {
+                delivered = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        std::fs::remove_dir_all(&cache).ok();
+        assert!(delivered, "第 15 页文字层未送达：选区覆盖层会失效");
+        let base_input = |events: Vec<egui::Event>, time: f64| {
+            let mut input = egui::RawInput::default();
+            input.screen_rect = Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(900.0, 720.0),
+            ));
+            input.viewport_id = reader_viewport;
+            input.viewports.insert(
+                reader_viewport,
+                egui::ViewportInfo {
+                    parent: Some(egui::ViewportId::ROOT),
+                    native_pixels_per_point: Some(1.0),
+                    ..Default::default()
+                },
+            );
+            input.events = events;
+            input.time = Some(time);
+            input
+        };
+        // 在第 15 页首行文字上拖拽：应产生选区。
+        // 文字层可能由预取先送达而窗口尚未滚到该页；继续滚动直到第 15 页
+        // 真正滚进视口（命中测试受裁剪矩形约束，视口外的行点不到）。
+        let page = app.library.reader.pdf_text[&14]
+            .as_ref()
+            .expect("page 15 text")
+            .clone();
+        let mut page_rect = egui::Rect::NOTHING;
+        for _ in 0..40 {
+            let mut output = ctx.run_ui(
+                base_input(
+                    vec![
+                        egui::Event::PointerMoved(egui::pos2(450.0, 360.0)),
+                        egui::Event::MouseWheel {
+                            unit: egui::MouseWheelUnit::Point,
+                            delta: egui::vec2(0.0, -300.0),
+                            phase: egui::TouchPhase::Move,
+                            source: egui::MouseWheelSource::Wheel,
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                    ],
+                    time,
+                ),
+                |ui| {
+                    egui::CentralPanel::default().show(ui, |ui| app.reader_ui(ui));
+                },
+            );
+            output.textures_delta.clear();
+            time += 0.1;
+            app.poll_pdf_pages();
+            let Some(texture) = app
+                .library
+                .reader
+                .image_textures
+                .get(&(14, 0))
+                .and_then(|slot| slot.as_ref())
+                .map(|texture| texture.id())
+            else {
+                continue;
+            };
+            if let Some(rect) = output
+                .shapes
+                .iter()
+                .find_map(|clipped| match &clipped.shape {
+                    egui::Shape::Mesh(mesh) if mesh.texture_id == texture => {
+                        Some(mesh.calc_bounds())
+                    }
+                    _ => None,
+                })
+            {
+                page_rect = rect;
+                if rect.min.y < 200.0 && rect.max.y > 500.0 {
+                    break;
+                }
+            }
+        }
+        assert!(
+            page_rect.min.y < 200.0 && page_rect.max.y > 500.0,
+            "第 15 页未滚进视口：{page_rect:?}"
+        );
+        let scale = page_rect.width() / page.width.max(1.0);
+        let point_at = |px: f32, py: f32| page_rect.min + egui::vec2(px * scale, py * scale);
+        // 选一条屏幕位置落在视口中部、矩形有效的行。
+        let line = page
+            .lines
+            .iter()
+            .filter(|item| {
+                item.chars.len() > 4 && item.rect.2 > item.rect.0 && item.rect.3 > item.rect.1
+            })
+            .filter(|item| {
+                let y = point_at(0.0, (item.rect.1 + item.rect.3) / 2.0).y;
+                y > 250.0 && y < 650.0
+            })
+            .min_by_key(|item| {
+                let y = point_at(0.0, (item.rect.1 + item.rect.3) / 2.0).y;
+                ((y - 450.0).abs() * 10.0) as i32
+            })
+            .expect("visible text line on page 15");
+        let baseline = (line.rect.1 + line.rect.3) / 2.0;
+        let start = point_at(line.chars[0].rect.0 + 1.0, baseline);
+        let end = point_at(line.chars[line.chars.len() - 2].rect.2, baseline);
+        let mut events = vec![
+            egui::Event::PointerMoved(start),
+            egui::Event::PointerButton {
+                pos: start,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ];
+        for fraction in [0.3, 0.6, 1.0] {
+            events.push(egui::Event::PointerMoved(start + (end - start) * fraction));
+        }
+        events.push(egui::Event::PointerButton {
+            pos: end,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        for event in events {
+            let mut output = ctx.run_ui(base_input(vec![event], time), |ui| {
+                egui::CentralPanel::default().show(ui, |ui| app.reader_ui(ui));
+            });
+            output.textures_delta.clear();
+            time += 0.1;
+        }
+        assert!(
+            app.library.reader.selection.is_some(),
+            "在真实第 15 页拖拽后应产生选区"
+        );
+    }
+
     #[test]
     fn pdf_page_allows_repeated_text_selection() {
         let mut png = Vec::new();
@@ -2498,6 +2730,7 @@ mod tests {
                         }
                     })
                     .collect(),
+                ..Default::default()
             }],
         };
         let ctx = egui::Context::default();
