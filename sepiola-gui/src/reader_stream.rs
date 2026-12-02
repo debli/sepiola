@@ -1558,6 +1558,23 @@ fn plan_window(
     }
 }
 
+/// PDF 页面模式的窗口外占位高度：与 `plan_window` 的章高估计同源
+/// （实测优先、缺测用均值），回补/丢弃章节时占位与偏移同步增减。
+fn pdf_spacer_heights(
+    total: usize,
+    start: usize,
+    end: usize,
+    heights: &HashMap<usize, f32>,
+    fallback: f32,
+    separator: f32,
+) -> (f32, f32) {
+    let spacer = |i: usize| heights.get(&i).copied().unwrap_or(fallback) + separator;
+    (
+        (0..start).map(spacer).sum::<f32>(),
+        (end + 1..total).map(spacer).sum::<f32>(),
+    )
+}
+
 /// 当前可见章节：取章节块顶部不超过可视区顶部（带少量容差）的最后一章。
 /// 容差用于回补上一章后目标章节恰好贴在可视区顶部时的浮点误差。
 fn visible_chapter(start: usize, tops: &[(usize, f32)], viewport_top: f32) -> usize {
@@ -1857,6 +1874,21 @@ impl SepiolaApp {
         // 点中 AI 彩标时弹出的条目。
         let mut clicked_annotation: Option<Annotation> = None;
 
+        // PDF 页面模式：窗口外的页用等高占位块计入内容高度，滚动条与
+        // 偏移因此反映全书位置而不是当前窗口。
+        let (top_spacer, bottom_spacer) = if page_mode {
+            pdf_spacer_heights(
+                total,
+                start,
+                end,
+                &self.library.reader.chapter_heights,
+                self.average_chapter_height(),
+                self.library.reader.separator_height,
+            )
+        } else {
+            (0.0, 0.0)
+        };
+
         // 缩放超过适配宽度时页面比视口宽，需要横向滚动。
         let mut scroll = if page_mode && zoom > 1.001 {
             egui::ScrollArea::both()
@@ -1875,7 +1907,7 @@ impl SepiolaApp {
                 ..Default::default()
             });
         if let Some(offset) = offset_override {
-            scroll = scroll.vertical_scroll_offset(offset);
+            scroll = scroll.vertical_scroll_offset(offset + top_spacer);
         }
         // 缩放变化后把页面水平居中：放大时左右溢出量相等。
         if page_mode && (zoom - zoom_initial).abs() > 0.001 && zoom > 1.001 {
@@ -1883,6 +1915,9 @@ impl SepiolaApp {
             scroll = scroll.horizontal_scroll_offset(inner * (zoom - 1.0) * 0.5);
         }
         let output = scroll.show(ui, |ui| {
+            if top_spacer > 0.0 {
+                ui.add_space(top_spacer);
+            }
             for index in start..=end {
                 let block_top = ui.cursor().top();
                 let chapter = &document.chapters[index];
@@ -2092,6 +2127,9 @@ impl SepiolaApp {
                     separator_seen = (ui.cursor().top() - separator_top).max(0.0);
                 }
             }
+            if bottom_spacer > 0.0 {
+                ui.add_space(bottom_spacer);
+            }
             ui.add_space(28.0);
         });
 
@@ -2105,7 +2143,8 @@ impl SepiolaApp {
             self.library.reader.separator_height = separator_seen;
         }
         self.library.reader.stream_inner_width = output.inner_rect.width();
-        self.library.reader.stream_offset = output.state.clamped_offset().y;
+        // 占位块存在时把全书偏移换算回窗口相对偏移。
+        self.library.reader.stream_offset = (output.state.clamped_offset().y - top_spacer).max(0.0);
 
         // 回补时用的是估计高度，渲染后用实际高度把内容位置校回来。
         if let Some((index, estimate)) = prepended {
@@ -2277,6 +2316,19 @@ mod tests {
         assert_eq!(img.get_pixel(0, 0).0, [20, 22, 26, 255]);
         assert_eq!(img.get_pixel(1, 0).0, [201, 205, 212, 255]);
         assert_eq!(img.get_pixel(2, 0).0, [255, 0, 0, 255]);
+    }
+
+    #[test]
+    fn pdf_spacer_heights_cover_outside_pages() {
+        let heights = HashMap::from([(0usize, 100.0f32)]);
+        let (top, bottom) = pdf_spacer_heights(10, 3, 5, &heights, 80.0, 20.0);
+        // 顶部：第 0 页实测 100+20，第 1、2 页缺测 80+20。
+        assert_eq!(top, 120.0 + 100.0 + 100.0);
+        // 底部：第 6..9 共 4 页，每页 80+20。
+        assert_eq!(bottom, 4.0 * 100.0);
+        // 窗口覆盖全书时两侧无占位。
+        let (top, bottom) = pdf_spacer_heights(10, 0, 9, &heights, 80.0, 20.0);
+        assert_eq!((top, bottom), (0.0, 0.0));
     }
 
     #[test]

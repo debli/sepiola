@@ -835,17 +835,45 @@
      - `pdf_page_block`：从 `ui.visuals().override_text_color`（`apply_reader_theme` 设置的文字色）和 `panel_fill`（主题背景）计算 tint 传入。
      - `reader_settings_window`：新增 `colors_changed` 标记，主题/背景色/文字色/调色板/重置任一变化时清空 `image_textures`，强制下一帧按新配色重新解码。
      - **深色主题选区反色**：位图文字是浅色，半透明选区底色会把文字一起压暗（位图无法像 TextEdit 那样自动把选中文字换成反色）。最初尝试按字符矩形用阅读器字体反色重绘选中字符，但字体度量不同导致**字号偏大、基线错位**；最终改为**像素级反相**：拖选期间缓存该页原始（未着色）位图（`ReaderState.pdf_select_raw`），对每个选区 run 裁剪出对应像素矩形，用 `invert_crop` 把白底→`selection.bg_fill`、黑字→`selection.stroke.color`（彩色像素保留），作为 NEAREST 纹理贴回原位。字形与大小和页面渲染完全一致，多行选区按 `pdf_sel_{page}_{run}` 命名避免纹理互相覆盖；浅色主题保持原半透明叠加，无选区时释放原始位图缓存。
+   - **全书滚动条模拟**：PDF 页面模式只渲染滑动窗口内的页，滚动条原本只反映窗口高度、位置失真。现在在内容顶部/底部插入窗口外页面的等高占位块（`pdf_spacer_heights`：实测章高优先、缺测用均值，与 `plan_window` 同源），内容高度=全书；`vertical_scroll_offset` 写入时加 `top_spacer`、读回 `stream_offset` 时减回，回补/丢弃章节时占位与偏移同步增减、视觉位置不跳。滚动条位置与滑块大小从此反映真实全书进度；目录跳转、PageUp/Down、位置恢复仍用窗口相对偏移，语义不变。
    - **测试**：
      - `tint_maps_gray_pixels_to_theme_colors`：纯函数单元测试，白→背景、黑→文字、红不变。
      - `pdf_page_texture_follows_reader_theme`：集成测试，应用 Night 主题后通过 `textures_delta` 验证纹理像素确实被重映射。
+     - `pdf_spacer_heights_cover_outside_pages`：占位高度计算单元测试。
 
 **验收**：
 - PDF 目录提取：无书签时从印刷目录页或标题识别生成目录，目录抽屉按层级缩进，点击跳转正确。
 - PDF 选区：拖拽选中文字弹出工具条（复制/分享/词典可用），切换主题后选区仍可读。
 - PDF 主题：切换到夜间/护眼/自定义配色时，PDF 页面跟随主题色，彩色插图不受影响；深色主题下选中文字颜色反转、清晰可读。
-- `cargo test --lib` 239 项通过，`cargo test -p sepiola-gui` 55 项通过。
+- PDF 滚动条：反映全书位置与进度，跳转/翻页/恢复位置行为不变。
+- `cargo test --lib` 239 项通过，`cargo test -p sepiola-gui` 57 项通过。
 
 **风险与开放问题**：
 - 标题识别对跨行标题（如 `6 Transactions: Concurrency Control` + `and Recovery`）仍会拆成两条；同列分栏的编号标题（如 `3.1 Shared Memory` 编号与标题分列）未识别（字号低于阈值）。
 - 灰度重映射对纯黑白扫描件效果最佳；彩色插图保持原样，但灰度插图会被着色（可接受）。
 - 主题切换时清空纹理缓存会触发重新解码（约几毫秒/页），用户无感知。
+
+---
+
+## M49：阅读器进度条跳转与导航历史
+
+**背景**：阅读器顶部进度条此前只读，无法点击跳转；跳章后没有后退/前进机制，用户从目录或引用跳走就回不来。目标：进度条可点击/拖动直接跳到对应进度；系统记住最多 100 个跳转位置；上一章/下一章旁加后退/前进按钮，可在这些位置间循环导航。
+
+**方案**（`sepiola-gui/src/reader.rs`）：
+
+1. **数据结构**：`NavPosition { chapter, offset, anchor }`（锚点章节 + 章内像素偏移 + 字符锚点，可精确恢复）；`ReaderState.nav_history: Vec<NavPosition>`（上限 `NAV_HISTORY_MAX = 100`）+ `nav_cursor`（当前下标）。打开书籍时用恢复位置初始化历史（单条、光标 0）。
+2. **进度条可交互**：`ProgressBar` 换成 `Sense::click_and_drag` 自绘控件（轨道 + 已读填充 + 手柄，拖动时手柄跟指针）；`clicked()` 或 `drag_stopped()` 时按指针 x 坐标算分数，`chapter_at_fraction` 用章节字符前缀和二分定位目标章。
+3. **跳转记录**：`push_nav_position` 先把当前实际阅读位置（`position_chapter`/`chapter_offset`/`anchor_char`，可能已滚动）写回光标条目，再丢弃光标之后的「前进」记录、追加新目标；超 100 条丢最旧。所有显式跳转（目录、上/下一章、进度条）都走「先 push 后 goto」，保证来源位置被记录。
+4. **后退/前进**：顶栏上一章/下一章旁新增两按钮（历史 <2 条时禁用）；`navigate_history(±1)` 用 `rem_euclid` 实现两端绕回（可循环），光标移动后 `goto_position` 精确恢复章节+偏移+锚点。
+5. **goto_position**：`goto_chapter` 重构为委托；一次写入窗口起点、`pending_offset`、`restore_anchor`（带锚点时首帧把锚点行滚到视口顶部）。
+
+**验收**：
+- 点击/拖动进度条跳到对应进度章节；百分比标签保留。
+- 后退/前进在记录位置间循环，两端绕回；跳走后可原样返回（含章内位置）。
+- 历史最多 100 条，超出丢最旧；新跳转丢弃「前进」分支。
+- 新增单元测试 `chapter_at_fraction_maps_progress_to_chapter`、`nav_history_truncates_forward_and_caps_at_100`、`nav_history_wraps_around_cyclically`；lib 239 项、gui 60 项测试全部通过。
+
+**风险与开放问题**：
+- 历史只在显式跳转时记录，自然滚动不产生新条目（与浏览器模型一致）；后退返回的是上次跳转时写回的位置。
+- 进度条按字符数映射，非文本类章节（图片页）的「进度」与视觉页码略有出入。
+- 历史为运行时状态，不跨会话持久化。

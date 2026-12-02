@@ -277,6 +277,10 @@ pub struct ReaderState {
     /// 拖选中页面的原始位图（未着色），选区反相直接裁剪它做像素级映射，
     /// 避免用阅读器字体重绘导致字号偏大、基线错位。
     pub pdf_select_raw: Option<(usize, Arc<image::RgbaImage>)>,
+    /// 显式跳转（目录、进度条、上/下一章、后退/前进）记录的位置，最多 100 条。
+    pub nav_history: Vec<NavPosition>,
+    /// 当前位于 `nav_history` 的下标。
+    pub nav_cursor: usize,
 }
 
 /// 后台渲染完成的一页：PNG 与像素尺寸，附带该页文字层版面（与 dpi 无关）。
@@ -298,6 +302,17 @@ pub struct PdfSelect {
     /// 是否处于拖动中；双击选词时为 false，按住不动不会把选区缩成一个字符。
     pub dragging: bool,
 }
+
+/// 导航历史里的一个位置：锚点章节 + 章内像素偏移 + 字符锚点。
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct NavPosition {
+    pub chapter: usize,
+    pub offset: f32,
+    pub anchor: Option<usize>,
+}
+
+/// 最多记住的显式跳转位置数。
+const NAV_HISTORY_MAX: usize = 100;
 
 impl Default for ReaderState {
     fn default() -> Self {
@@ -387,6 +402,8 @@ impl Default for ReaderState {
             pdf_text: HashMap::new(),
             pdf_select: None,
             pdf_select_raw: None,
+            nav_history: Vec::new(),
+            nav_cursor: 0,
         }
     }
 }
@@ -740,6 +757,13 @@ impl SepiolaApp {
                 self.library.reader.pending_offset = Some(offset);
                 self.library.reader.restore_anchor = anchor;
                 self.library.reader.chapter_offset = offset;
+                // 导航历史从恢复位置重新开始。
+                self.library.reader.nav_history = vec![NavPosition {
+                    chapter: position_chapter,
+                    offset,
+                    anchor,
+                }];
+                self.library.reader.nav_cursor = 0;
                 self.library.message = format!(
                     "已打开《{}》：{} 章",
                     self.library.reader.title,
@@ -2126,6 +2150,8 @@ impl SepiolaApp {
         let chapter = self.library.reader.chapter.min(total.saturating_sub(1));
         let mut navigation: Option<isize> = None;
         let mut jump: Option<usize> = None;
+        let nav_ready = self.library.reader.nav_history.len() >= 2;
+        let mut nav_delta: Option<isize> = None;
         self.reader_toc_drawer(ui, &document, &mut jump);
         egui::Frame::NONE
             .inner_margin(egui::Margin::symmetric(12, 6))
@@ -2142,6 +2168,18 @@ impl SepiolaApp {
                     .clicked()
                     {
                         navigation = Some(1);
+                    }
+                    if pointing_hand(ui.add_enabled(nav_ready, egui::Button::new("后退")))
+                        .on_hover_text("循环后退到上一个记录的位置")
+                        .clicked()
+                    {
+                        nav_delta = Some(-1);
+                    }
+                    if pointing_hand(ui.add_enabled(nav_ready, egui::Button::new("前进")))
+                        .on_hover_text("循环前进到下一个记录的位置")
+                        .clicked()
+                    {
+                        nav_delta = Some(1);
                     }
                     // 章节号优先用目录里的真实编号（如 Chapter 55 → 55/105），
                     // 识别不到时才回退到文档序号，避免前置内容把编号顶偏。
@@ -2169,21 +2207,53 @@ impl SepiolaApp {
         if ui.input(|input| input.key_pressed(egui::Key::ArrowRight)) {
             navigation = Some(1);
         }
-        // 全书阅读进度：章节导航下方的细进度条，通栏显示。
+        // 全书阅读进度：可点击/拖动的进度条，松手或点击时跳到对应位置。
         let progress = self.reading_progress();
+        let mut progress_fraction: Option<f32> = None;
         egui::Frame::NONE
             .inner_margin(egui::Margin::symmetric(12, 0))
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     let percent = format!("{:.1}%", progress * 100.0);
                     let bar_width = (ui.available_width() - 52.0).max(40.0);
-                    ui.add(
-                        egui::ProgressBar::new(progress)
-                            .desired_width(bar_width)
-                            .desired_height(6.0)
-                            .corner_radius(3.0),
-                    )
-                    .on_hover_text("全书阅读进度");
+                    let (rect, response) = ui.allocate_exact_size(
+                        egui::vec2(bar_width, 14.0),
+                        egui::Sense::click_and_drag(),
+                    );
+                    if ui.is_rect_visible(rect) {
+                        let track =
+                            egui::Rect::from_center_size(rect.center(), egui::vec2(bar_width, 6.0));
+                        let visuals = ui.visuals();
+                        ui.painter()
+                            .rect_filled(track, 3.0, visuals.faint_bg_color);
+                        let fill = egui::Rect::from_min_size(
+                            track.min,
+                            egui::vec2(track.width() * progress, track.height()),
+                        );
+                        ui.painter()
+                            .rect_filled(fill, 3.0, visuals.selection.stroke.color);
+                        // 拖动时手柄跟随指针，否则停在当前进度。
+                        let knob_x = response
+                            .interact_pointer_pos()
+                            .map_or(track.left() + track.width() * progress, |pos| {
+                                pos.x.clamp(track.left(), track.right())
+                            });
+                        ui.painter().circle_filled(
+                            egui::pos2(knob_x, track.center().y),
+                            5.0,
+                            visuals.selection.stroke.color,
+                        );
+                    }
+                    if response.clicked() || response.drag_stopped() {
+                        if let Some(pos) = response.interact_pointer_pos() {
+                            progress_fraction = Some(
+                                ((pos.x - rect.left()) / rect.width().max(1.0)).clamp(0.0, 1.0),
+                            );
+                        }
+                    }
+                    response
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .on_hover_text("全书阅读进度，点击或拖动跳转到对应位置");
                     ui.label(egui::RichText::new(percent).small().weak());
                 });
             });
@@ -2205,12 +2275,35 @@ impl SepiolaApp {
         self.pending_cards_window(ui.ctx());
 
         if let Some(index) = jump {
+            // 先记录（写回来源位置并追加目标），再跳转。
+            self.push_nav_position(NavPosition {
+                chapter: index,
+                offset: 0.0,
+                anchor: None,
+            });
             self.goto_chapter(index);
         } else if let Some(delta) = navigation {
             let target = (chapter as isize + delta).clamp(0, total as isize - 1) as usize;
             if target != chapter {
+                self.push_nav_position(NavPosition {
+                    chapter: target,
+                    offset: 0.0,
+                    anchor: None,
+                });
                 self.goto_chapter(target);
             }
+        }
+        if let Some(delta) = nav_delta {
+            self.navigate_history(delta);
+        }
+        if let Some(fraction) = progress_fraction {
+            let chapter = self.chapter_at_fraction(fraction);
+            self.push_nav_position(NavPosition {
+                chapter,
+                offset: 0.0,
+                anchor: None,
+            });
+            self.goto_chapter(chapter);
         }
     }
 
@@ -2343,22 +2436,92 @@ impl SepiolaApp {
     }
 
     pub fn goto_chapter(&mut self, chapter: usize) {
+        self.goto_position(NavPosition {
+            chapter,
+            offset: 0.0,
+            anchor: None,
+        });
+    }
+
+    /// 跳到指定位置：窗口起点、偏移与字符锚点一次到位。
+    fn goto_position(&mut self, position: NavPosition) {
+        let total = self
+            .library
+            .reader
+            .document
+            .as_ref()
+            .map_or(1, |document| document.chapters.len().max(1));
+        let chapter = position.chapter.min(total - 1);
         self.library.reader.chapter = chapter;
         self.library.reader.stream_start = chapter;
         self.library.reader.stream_end = chapter;
         self.library.reader.stream_generation =
             self.library.reader.stream_generation.wrapping_add(1);
-        self.library.reader.stream_offset = 0.0;
+        self.library.reader.stream_offset = position.offset;
         // 必须显式写回偏移，否则偏移恰好不变时（例如跳到第一章）ScrollArea
         // 会保留旧的内部偏移，跳转看起来没有生效。
-        self.library.reader.pending_offset = Some(0.0);
-        self.library.reader.chapter_offset = 0.0;
+        self.library.reader.pending_offset = Some(position.offset);
+        self.library.reader.chapter_offset = position.offset;
         self.library.reader.position_chapter = chapter;
-        // 主动跳章后旧锚点失效，等正文流按新位置重新生成。
+        // 主动跳章后旧锚点失效，等正文流按新位置重新生成；
+        // 带字符锚点时首帧把锚点行滚到视口顶部。
         self.library.reader.anchor_char = None;
-        self.library.reader.restore_anchor = None;
-        self.library.reader.restore_position_chapter = None;
+        self.library.reader.restore_anchor = position.anchor;
         self.save_reader_position();
+    }
+
+    /// 记录一次显式跳转的目标位置：先把当前实际阅读位置（可能已滚动）
+    /// 写回光标条目，再丢弃光标之后的「前进」记录并追加新位置；
+    /// 超过上限时丢掉最旧的一条，光标停在末尾。
+    fn push_nav_position(&mut self, position: NavPosition) {
+        let live = NavPosition {
+            chapter: self.library.reader.position_chapter,
+            offset: self.library.reader.chapter_offset,
+            anchor: self.library.reader.anchor_char,
+        };
+        let history = &mut self.library.reader.nav_history;
+        let cursor = self.library.reader.nav_cursor.min(history.len().saturating_sub(1));
+        if let Some(entry) = history.get_mut(cursor) {
+            *entry = live;
+        }
+        history.truncate(cursor + 1);
+        history.push(position);
+        if history.len() > NAV_HISTORY_MAX {
+            let excess = history.len() - NAV_HISTORY_MAX;
+            history.drain(..excess);
+        }
+        self.library.reader.nav_cursor = history.len() - 1;
+    }
+
+    /// 循环后退/前进：到两端后绕回另一端（可循环）。
+    fn navigate_history(&mut self, delta: isize) {
+        let len = self.library.reader.nav_history.len();
+        if len < 2 {
+            return;
+        }
+        let cursor = self.library.reader.nav_cursor.min(len - 1);
+        let next = (cursor as isize + delta).rem_euclid(len as isize) as usize;
+        self.library.reader.nav_cursor = next;
+        let position = self.library.reader.nav_history[next];
+        self.goto_position(position);
+    }
+
+    /// 全书进度分数 → 章节序号（按字符前缀和定位）。
+    fn chapter_at_fraction(&self, fraction: f32) -> usize {
+        let offsets = &self.library.reader.chapter_char_offsets;
+        let Some(&total) = offsets.last() else {
+            return 0;
+        };
+        if total == 0 || offsets.len() < 2 {
+            return 0;
+        }
+        let target = (fraction.clamp(0.0, 1.0) * total as f32) as usize;
+        offsets
+            .iter()
+            .position(|&end| end > target)
+            .map(|index| index - 1)
+            .unwrap_or(offsets.len() - 2)
+            .min(offsets.len() - 2)
     }
 }
 
@@ -2443,6 +2606,91 @@ impl SepiolaApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sepiola::reader::Chapter;
+
+    fn app_with_chapters(n: usize) -> SepiolaApp {
+        let ctx = egui::Context::default();
+        let mut app = SepiolaApp::new(&eframe::CreationContext::_new_kittest(ctx.clone()));
+        app.library.root.clear();
+        app.library.reader = ReaderState::default();
+        let document = Arc::new(BookDocument {
+            chapters: (0..n)
+                .map(|i| Chapter {
+                    title: format!("第{i}章"),
+                    text: "x".repeat(100),
+                    ..Chapter::default()
+                })
+                .collect(),
+            ..BookDocument::default()
+        });
+        // 章节字符前缀和。
+        let mut offsets = vec![0usize];
+        let mut total = 0usize;
+        for chapter in &document.chapters {
+            total += chapter.text.chars().count();
+            offsets.push(total);
+        }
+        app.library.reader.chapter_char_offsets = offsets;
+        app.library.reader.document = Some(document);
+        app
+    }
+
+    #[test]
+    fn chapter_at_fraction_maps_progress_to_chapter() {
+        let app = app_with_chapters(10);
+        assert_eq!(app.chapter_at_fraction(0.0), 0);
+        assert_eq!(app.chapter_at_fraction(0.05), 0);
+        assert_eq!(app.chapter_at_fraction(0.15), 1);
+        assert_eq!(app.chapter_at_fraction(0.95), 9);
+        assert_eq!(app.chapter_at_fraction(1.0), 9);
+    }
+
+    #[test]
+    fn nav_history_truncates_forward_and_caps_at_100() {
+        let mut app = app_with_chapters(200);
+        app.library.reader.nav_history = vec![NavPosition { chapter: 0, offset: 0.0, anchor: None }];
+        app.library.reader.nav_cursor = 0;
+        // 依次跳转到 1..=100 章。
+        for chapter in 1..=100 {
+            app.push_nav_position(NavPosition { chapter, offset: 0.0, anchor: None });
+        }
+        // 上限 100 条。
+        assert_eq!(app.library.reader.nav_history.len(), 100);
+        assert_eq!(app.library.reader.nav_cursor, 99);
+        // 后退 5 次（cursor 99→94）。
+        for _ in 0..5 {
+            app.navigate_history(-1);
+        }
+        assert_eq!(app.library.reader.nav_cursor, 94);
+        // 此时新跳转会丢弃光标之后的「前进」记录：保留 0..=94 共 95 条 + 新目标。
+        app.push_nav_position(NavPosition {
+            chapter: 150,
+            offset: 0.0,
+            anchor: None,
+        });
+        assert_eq!(app.library.reader.nav_history.len(), 96);
+        assert_eq!(app.library.reader.nav_cursor, 95);
+        assert_eq!(app.library.reader.nav_history[95].chapter, 150);
+    }
+
+    #[test]
+    fn nav_history_wraps_around_cyclically() {
+        let mut app = app_with_chapters(10);
+        app.library.reader.nav_history = vec![
+            NavPosition { chapter: 0, offset: 0.0, anchor: None },
+            NavPosition { chapter: 3, offset: 0.0, anchor: None },
+            NavPosition { chapter: 7, offset: 0.0, anchor: None },
+        ];
+        app.library.reader.nav_cursor = 2;
+        // 在末尾按前进 → 绕回开头。
+        app.navigate_history(1);
+        assert_eq!(app.library.reader.nav_cursor, 0);
+        assert_eq!(app.library.reader.chapter, 0);
+        // 在开头按后退 → 绕到末尾。
+        app.navigate_history(-1);
+        assert_eq!(app.library.reader.nav_cursor, 2);
+        assert_eq!(app.library.reader.chapter, 7);
+    }
 
     #[test]
     fn stale_pdf_result_does_not_clear_current_dpi_request() {
