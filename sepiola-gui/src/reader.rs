@@ -198,7 +198,9 @@ pub struct ReaderState {
     /// 分析结果窗口需要滚动到的章节（发起分析后定位用）。
     pub analysis_scroll_to: Option<usize>,
     pub analysis_error: Option<String>,
-    pub analysis_receiver: Option<Receiver<Result<(usize, Analysis), String>>>,
+    /// 最近一次分析失败的（章节, 错误），用于在结果窗口高亮失败章节。
+    pub analysis_failed: Option<(usize, String)>,
+    pub analysis_receiver: Option<Receiver<Result<(usize, Analysis), (usize, String)>>>,
     /// 分段分析的实时进度（后台线程写入，界面每帧读取）。
     pub analysis_progress: Option<Arc<Mutex<AnalysisProgress>>>,
     /// 本次分析的开始时间，用于界面显示实时耗时。
@@ -361,6 +363,7 @@ impl Default for ReaderState {
             analysis_loading: None,
             analysis_scroll_to: None,
             analysis_error: None,
+            analysis_failed: None,
             analysis_receiver: None,
             analysis_progress: None,
             analysis_started: None,
@@ -807,7 +810,7 @@ impl SepiolaApp {
         let thread_progress = progress.clone();
         let (sender, receiver) = channel();
         std::thread::spawn(move || {
-            let result = analyze::analyze_chapter_with_progress(
+            let result = match analyze::analyze_chapter_with_progress(
                 &settings,
                 &document,
                 chapter,
@@ -816,13 +819,19 @@ impl SepiolaApp {
                         *slot = update;
                     }
                 },
-            )
-            .map(|analysis| (chapter, analysis));
+            ) {
+                Ok(analysis) => Ok((chapter, analysis)),
+                // 失败也要带上章节号，结果窗口才能高亮出错的章节。
+                Err(error) => Err((chapter, error)),
+            };
             let _ = sender.send(result);
         });
         self.library.reader.analysis_loading = Some(chapter);
         self.library.reader.analysis_scroll_to = Some(chapter);
         self.library.reader.analysis_error = None;
+        if self.library.reader.analysis_failed.as_ref().is_some_and(|(failed, _)| *failed == chapter) {
+            self.library.reader.analysis_failed = None;
+        }
         self.library.reader.analysis_receiver = Some(receiver);
         self.library.reader.analysis_progress = Some(progress);
         self.library.reader.analysis_started = Some(Instant::now());
@@ -834,7 +843,10 @@ impl SepiolaApp {
             Some(receiver) => match receiver.try_recv() {
                 Ok(result) => Some(result),
                 Err(TryRecvError::Empty) => None,
-                Err(TryRecvError::Disconnected) => Some(Err("分析线程已退出".to_string())),
+                Err(TryRecvError::Disconnected) => Some(Err((
+                    self.library.reader.analysis_loading.unwrap_or_default(),
+                    "分析线程已退出".to_string(),
+                ))),
             },
             None => None,
         };
@@ -867,9 +879,15 @@ impl SepiolaApp {
                 self.library.reader.show_annotations = true;
                 self.library.reader.analysis_open = true;
                 self.library.reader.analysis_error = None;
+                self.library.reader.analysis_failed = None;
                 self.save_book_analysis();
             }
-            Err(error) => self.library.reader.analysis_error = Some(error),
+            Err((chapter, error)) => {
+                self.library.reader.analysis_failed = Some((chapter, error.clone()));
+                self.library.reader.analysis_error = Some(error);
+                // 失败章节也滚到可见处，方便看到高亮。
+                self.library.reader.analysis_scroll_to = Some(chapter);
+            }
         }
     }
 
@@ -1152,6 +1170,7 @@ impl SepiolaApp {
         };
         let loading = self.library.reader.analysis_loading;
         let error = self.library.reader.analysis_error.clone();
+        let failed = self.library.reader.analysis_failed.clone();
         let cards_loading = self.library.reader.cards_loading;
         let cards_error = self.library.reader.cards_error.clone();
         let mut show_annotations = self.library.reader.show_annotations;
@@ -1263,6 +1282,8 @@ impl SepiolaApp {
                                     }
                                 }
                                 None if loading == Some(index) => "分析中…".to_string(),
+                                None if failed.as_ref().is_some_and(|(chapter, _)| *chapter == index) =>
+                                    "失败".to_string(),
                                 None => "未分析".to_string(),
                             };
                             // 发起分析后自动滚动到对应章节并展开。
@@ -1273,7 +1294,9 @@ impl SepiolaApp {
                                 }
                             };
                             let response = egui::CollapsingHeader::new(header)
-                            .open((scroll_to == Some(index)).then_some(true))
+                            .open((scroll_to == Some(index)
+                                || failed.as_ref().is_some_and(|(chapter, _)| *chapter == index))
+                                .then_some(true))
                             .id_salt(("book_analysis_chapter", index))
                             .default_open(index == current && entry.is_some())
                             .show(ui, |ui| {
@@ -1285,6 +1308,16 @@ impl SepiolaApp {
                                         clear_chapter = Some(index);
                                     }
                                 });
+                                // 失败章节：显示错误并保留重新分析的入口。
+                                if let Some((_, message)) = &failed {
+                                    if entry.is_none() {
+                                        ui.colored_label(
+                                            egui::Color32::from_rgb(200, 70, 70),
+                                            message.as_str(),
+                                        );
+                                        return;
+                                    }
+                                }
                                 let Some(entry) = entry else {
                                     ui.weak("尚未分析，点击上方按钮生成。");
                                     return;

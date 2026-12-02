@@ -877,3 +877,18 @@
 - 历史只在显式跳转时记录，自然滚动不产生新条目（与浏览器模型一致）；后退返回的是上次跳转时写回的位置。
 - 进度条按字符数映射，非文本类章节（图片页）的「进度」与视觉页码略有出入。
 - 历史为运行时状态，不跨会话持久化。
+
+---
+
+## M50：分析失败时高亮失败章节
+
+**背景**：AI 分析失败时，结果窗口顶部的错误信息看不出是哪一章失败；失败章节的折叠头恢复为「未分析」，无法快速定位重试。根因是后台线程只发 `Err(String)`，丢掉了章节号。
+
+**方案**（`sepiola-gui/src/reader.rs`）：
+
+1. 通道错误类型改为 `(usize, String)`；线程 `match analyze_chapter_with_progress { Ok → Ok((chapter, analysis)), Err → Err((chapter, error)) }`；`Disconnected` 分支用 `analysis_loading` 补章节号。
+2. `ReaderState` 新增 `analysis_failed: Option<(usize, String)>`；`poll_analysis` 失败时写入，成功时清除；`start_chapter_analysis` 对同一章节清除旧失败记录。
+3. 结果窗口：失败章节折叠头强制展开（与 `scroll_to` 同源）、状态显示「失败」、内部用红色显示错误信息；重新分析同一章时自动清除失败记录。
+4. 部分失败（有 chunk 成功且 items 非空）原本就保存，行为不变。
+
+**验收**：分析失败后结果窗口自动滚到失败章节、折叠头展开、状态「失败」、内部红色错误；重新分析同一章清除失败状态；lib 239 + gui 60 全部通过。
