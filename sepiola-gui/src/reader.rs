@@ -274,6 +274,9 @@ pub struct ReaderState {
     pub pdf_text: HashMap<usize, Option<Arc<sepiola::reader::pdf::PdfTextPage>>>,
     /// 位图页面上的文字选区（字符序号区间）。
     pub pdf_select: Option<PdfSelect>,
+    /// 拖选中页面的原始位图（未着色），选区反相直接裁剪它做像素级映射，
+    /// 避免用阅读器字体重绘导致字号偏大、基线错位。
+    pub pdf_select_raw: Option<(usize, Arc<image::RgbaImage>)>,
 }
 
 /// 后台渲染完成的一页：PNG 与像素尺寸，附带该页文字层版面（与 dpi 无关）。
@@ -383,6 +386,7 @@ impl Default for ReaderState {
             pdf_text_mode: false,
             pdf_text: HashMap::new(),
             pdf_select: None,
+            pdf_select_raw: None,
         }
     }
 }

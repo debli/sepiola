@@ -563,17 +563,20 @@ fn image_texture(
         data,
         max_width,
         egui::TextureOptions::LINEAR,
+        None,
     );
     textures.insert((chapter, index), texture.clone());
     texture
 }
 
 /// PDF 页位图的纹理：按屏幕物理像素 1:1 渲染，放大缩小时都保持像素边缘清晰。
+/// 主题配色激活时，灰度像素（文字与页面底色）重映射到主题色，彩色像素（插图）保持原样。
 fn pdf_page_texture(
     textures: &mut HashMap<(usize, usize), Option<egui::TextureHandle>>,
     ctx: &egui::Context,
     page: usize,
     data: &std::sync::Arc<Vec<u8>>,
+    tint: Option<(egui::Color32, egui::Color32)>,
 ) -> Option<egui::TextureHandle> {
     let options = egui::TextureOptions {
         magnification: egui::TextureFilter::Nearest,
@@ -584,7 +587,7 @@ fn pdf_page_texture(
     if let Some(cached) = textures.get(&(page, 0)) {
         return cached.clone();
     }
-    let texture = decode_texture(ctx, page, 0, data, PDF_TEXTURE_MAX_WIDTH, options);
+    let texture = decode_texture(ctx, page, 0, data, PDF_TEXTURE_MAX_WIDTH, options, tint);
     textures.insert((page, 0), texture.clone());
     texture
 }
@@ -596,6 +599,7 @@ fn decode_texture(
     data: &[u8],
     max_width: u32,
     options: egui::TextureOptions,
+    tint: Option<(egui::Color32, egui::Color32)>,
 ) -> Option<egui::TextureHandle> {
     let decoded = image::load_from_memory(data).ok()?;
     // 超大插图先等比缩小，避免纹理占用过多显存。
@@ -606,10 +610,69 @@ fn decode_texture(
     } else {
         decoded
     };
-    let rgba = decoded.to_rgba8();
+    let mut rgba = decoded.to_rgba8();
+    if let Some((background, text)) = tint {
+        tint_gray_pixels(&mut rgba, background, text);
+    }
     let size = [rgba.width() as usize, rgba.height() as usize];
     let color = egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw());
     Some(ctx.load_texture(format!("reader_image_{chapter}_{index}"), color, options))
+}
+
+/// 把灰度像素（文字与页面底色）重映射到主题配色；彩色像素（插图）保持原样。
+/// 亮度 1.0（白）→ 背景色；亮度 0.0（黑）→ 文字色；中间灰度线性插值，
+/// 保留文字边缘的抗锯齿过渡。
+fn tint_gray_pixels(rgba: &mut image::RgbaImage, background: egui::Color32, text: egui::Color32) {
+    let [br, bg, bb, _] = background.to_array();
+    let [tr, tg, tb, _] = text.to_array();
+    for pixel in rgba.pixels_mut() {
+        let [r, g, b, a] = pixel.0;
+        // 彩色像素（插图/图片）：通道差大于阈值则保留原样。
+        let spread = r.max(g).max(b) as i16 - r.min(g).min(b) as i16;
+        if spread > 24 {
+            continue;
+        }
+        let l = (0.299 * r as f32 + 0.587 * g as f32 + 0.114 * b as f32) / 255.0;
+        let mix = |t: u8, b: u8| {
+            (t as f32 + (b as f32 - t as f32) * l)
+                .round()
+                .clamp(0.0, 255.0) as u8
+        };
+        pixel.0 = [mix(tr, br), mix(tg, bg), mix(tb, bb), a];
+    }
+}
+
+/// 从原始（未着色）位图裁剪出选区矩形并做像素级反相：白底→选区底色、
+/// 黑字→选区文字色，彩色像素保持原样。用位图自身映射，字形与大小
+/// 与页面渲染完全一致，避免用阅读器字体重绘导致的偏大与错位。
+fn invert_crop(
+    img: &image::RgbaImage,
+    area: (u32, u32, u32, u32),
+    sel_bg: egui::Color32,
+    sel_fg: egui::Color32,
+) -> image::RgbaImage {
+    let (x0, y0, x1, y1) = area;
+    let [br, bg, bb, _] = sel_bg.to_array();
+    let [fr, fg, fb, _] = sel_fg.to_array();
+    let mut out = image::RgbaImage::new(x1 - x0, y1 - y0);
+    for (offset, pixel) in out.pixels_mut().enumerate() {
+        let ix = x0 + (offset as u32 % (x1 - x0));
+        let iy = y0 + (offset as u32 / (x1 - x0));
+        let [r, g, b, a] = img.get_pixel(ix, iy).0;
+        let spread = r.max(g).max(b) as i16 - r.min(g).min(b) as i16;
+        if spread > 24 {
+            *pixel = image::Rgba([r, g, b, a]);
+            continue;
+        }
+        let l = (0.299 * r as f32 + 0.587 * g as f32 + 0.114 * b as f32) / 255.0;
+        let mix = |f: u8, background: u8| {
+            (f as f32 + (background as f32 - f as f32) * l)
+                .round()
+                .clamp(0.0, 255.0) as u8
+        };
+        *pixel = image::Rgba([mix(fr, br), mix(fg, bg), mix(fb, bb), a]);
+    }
+    out
 }
 
 /// 单张插图解码后的最大宽度（像素）。
@@ -710,6 +773,7 @@ fn pdf_page_block(
     found: &mut Option<Selection>,
     deselected: &mut bool,
     toolbar_buttons: &[egui::Rect],
+    select_raw: &mut Option<(usize, Arc<image::RgbaImage>)>,
 ) -> ChapterRender {
     let available = ui.available_width();
     let width = available * zoom;
@@ -724,8 +788,16 @@ fn pdf_page_block(
     let aspect = pdf_page_aspect(dims, page_aspect, aspect, text);
     let mut page_rect = None;
     let has_data = data.is_some();
+    // 拖选反相需要原始（未着色）位图，先留一份字节。
+    let raw_data = data.clone();
+    // 主题配色激活时（override_text_color 由 apply_reader_theme 设置），
+    // 把灰度像素（文字与页面底色）重映射到主题色，彩色像素（插图）保持原样。
+    let tint = ui
+        .visuals()
+        .override_text_color
+        .map(|text| (ui.visuals().panel_fill, text));
     if let Some(data) = data {
-        if let Some(texture) = pdf_page_texture(textures, ui.ctx(), index, &data) {
+        if let Some(texture) = pdf_page_texture(textures, ui.ctx(), index, &data, tint) {
             // 按纹理实际像素尺寸反算逻辑大小，保证 Nearest 贴图 1:1；
             // 若用 available*zoom 的浮点尺寸，ceil 后多出的几像素会被不均匀
             // 丢弃，文字边缘出现"上虚下实"的条纹。
@@ -973,6 +1045,21 @@ fn pdf_page_block(
                 let end = (end + 1).min(page_flat_len(page));
                 if has_range && end > start {
                     let scale = rect.width() / page.width.max(1.0);
+                    // 深色主题下位图文字是浅色，半透明选区底色会把文字一起压暗
+                    // （位图无法像 TextEdit 那样把选中文字换成反色）；
+                    // 改为裁剪原始位图做像素级反相，字形与大小和页面完全一致。
+                    let invert = tint.map_or(false, |(_, text)| {
+                        let [r, g, b, _] = text.to_array();
+                        0.299 * r as f32 + 0.587 * g as f32 + 0.114 * b as f32 > 128.0
+                    });
+                    if invert && select_raw.as_ref().map_or(true, |(page, _)| *page != index) {
+                        // 拖选期间按页缓存原始位图，避免每帧重复解码。
+                        if let Some(bytes) = raw_data.as_ref() {
+                            if let Ok(decoded) = image::load_from_memory(bytes) {
+                                *select_raw = Some((index, Arc::new(decoded.to_rgba8())));
+                            }
+                        }
+                    }
                     let mut highlight = None::<egui::Rect>;
                     // 逐行、逐段收集高亮矩形：跨行选区不能用一个大矩形，
                     // 否则行间空白、分栏缝隙也会被涂上，看起来像选中了空白。
@@ -1016,16 +1103,62 @@ fn pdf_page_block(
                         }
                         flat += 1;
                     }
-                    for run in &runs {
+                    for (n, run) in runs.iter().enumerate() {
                         highlight = Some(match highlight {
                             Some(merged) => merged.union(*run),
                             None => *run,
                         });
-                        ui.painter().rect_filled(
-                            run.expand2(egui::vec2(1.0, SELECTION_PAD)),
-                            2.0,
-                            ui.visuals().selection.bg_fill.gamma_multiply(0.55),
-                        );
+                        let pad_rect = run.expand2(egui::vec2(1.0, SELECTION_PAD));
+                        let mut inverted = false;
+                        if invert {
+                            if let Some((_, img)) = select_raw.as_ref() {
+                                let sx = img.width() as f32 / rect.width().max(1.0);
+                                let sy = img.height() as f32 / rect.height().max(1.0);
+                                let x0 =
+                                    ((pad_rect.min.x - rect.min.x) * sx).clamp(0.0, img.width() as f32 - 1.0) as u32;
+                                let y0 =
+                                    ((pad_rect.min.y - rect.min.y) * sy).clamp(0.0, img.height() as f32 - 1.0) as u32;
+                                let x1 = ((pad_rect.max.x - rect.min.x) * sx)
+                                    .clamp(1.0, img.width() as f32)
+                                    .round() as u32;
+                                let y1 = ((pad_rect.max.y - rect.min.y) * sy)
+                                    .clamp(1.0, img.height() as f32)
+                                    .round() as u32;
+                                if x1 > x0 && y1 > y0 {
+                                    let crop = invert_crop(
+                                        img,
+                                        (x0, y0, x1, y1),
+                                        ui.visuals().selection.bg_fill,
+                                        ui.visuals().selection.stroke.color,
+                                    );
+                                    let size = [crop.width() as usize, crop.height() as usize];
+                                    let color =
+                                        egui::ColorImage::from_rgba_unmultiplied(size, crop.as_raw());
+                                    let texture = ui.ctx().load_texture(
+                                        format!("pdf_sel_{index}_{n}"),
+                                        color,
+                                        egui::TextureOptions::NEAREST,
+                                    );
+                                    ui.painter().image(
+                                        texture.id(),
+                                        pad_rect,
+                                        egui::Rect::from_min_max(
+                                            egui::pos2(0.0, 0.0),
+                                            egui::pos2(1.0, 1.0),
+                                        ),
+                                        egui::Color32::WHITE,
+                                    );
+                                    inverted = true;
+                                }
+                            }
+                        }
+                        if !inverted {
+                            ui.painter().rect_filled(
+                                pad_rect,
+                                2.0,
+                                ui.visuals().selection.bg_fill.gamma_multiply(0.55),
+                            );
+                        }
                     }
                     let picked = collected.trim().to_string();
                     if !picked.is_empty() {
@@ -1038,6 +1171,9 @@ fn pdf_page_block(
                             highlight: None,
                         });
                     }
+                } else {
+                    // 没有选区时释放原始位图缓存。
+                    *select_raw = None;
                 }
             }
         }
@@ -1789,6 +1925,7 @@ impl SepiolaApp {
                         &mut found,
                         &mut deselected,
                         &toolbar_button_rects,
+                        &mut self.library.reader.pdf_select_raw,
                     )
                 } else {
                     chapter_block(
@@ -2126,6 +2263,106 @@ mod tests {
     use super::*;
     use sepiola::reader::TextStyle;
     use std::collections::HashMap;
+
+    #[test]
+    fn tint_maps_gray_pixels_to_theme_colors() {
+        let mut img = image::RgbaImage::from_pixel(3, 1, image::Rgba([0, 0, 0, 255]));
+        img.put_pixel(0, 0, image::Rgba([255, 255, 255, 255]));
+        img.put_pixel(1, 0, image::Rgba([0, 0, 0, 255]));
+        img.put_pixel(2, 0, image::Rgba([255, 0, 0, 255]));
+        let bg = egui::Color32::from_rgb(20, 22, 26);
+        let text = egui::Color32::from_rgb(201, 205, 212);
+        tint_gray_pixels(&mut img, bg, text);
+        // 白→背景色，黑→文字色，彩色像素不动。
+        assert_eq!(img.get_pixel(0, 0).0, [20, 22, 26, 255]);
+        assert_eq!(img.get_pixel(1, 0).0, [201, 205, 212, 255]);
+        assert_eq!(img.get_pixel(2, 0).0, [255, 0, 0, 255]);
+    }
+
+    #[test]
+    fn invert_crop_maps_pixels_to_selection_colors() {
+        let mut img = image::RgbaImage::new(3, 1);
+        img.put_pixel(0, 0, image::Rgba([255, 255, 255, 255]));
+        img.put_pixel(1, 0, image::Rgba([0, 0, 0, 255]));
+        img.put_pixel(2, 0, image::Rgba([255, 0, 0, 255]));
+        let sel_bg = egui::Color32::from_rgb(51, 80, 122);
+        let sel_fg = egui::Color32::from_rgb(204, 175, 133);
+        let crop = invert_crop(&img, (0, 0, 3, 1), sel_bg, sel_fg);
+        // 白→选区底色，黑→选区文字色，彩色像素不动。
+        assert_eq!(crop.get_pixel(0, 0).0, [51, 80, 122, 255]);
+        assert_eq!(crop.get_pixel(1, 0).0, [204, 175, 133, 255]);
+        assert_eq!(crop.get_pixel(2, 0).0, [255, 0, 0, 255]);
+    }
+
+    #[test]
+    fn pdf_page_texture_follows_reader_theme() {        // 构造一张含白底、黑字、红色色块的 3×1 PNG，验证主题配色会重映射灰度像素。
+        let mut raw = image::RgbaImage::new(3, 1);
+        raw.put_pixel(0, 0, image::Rgba([255, 255, 255, 255]));
+        raw.put_pixel(1, 0, image::Rgba([0, 0, 0, 255]));
+        raw.put_pixel(2, 0, image::Rgba([255, 0, 0, 255]));
+        let mut png = Vec::new();
+        image::DynamicImage::ImageRgba8(raw)
+            .write_to(
+                &mut std::io::Cursor::new(&mut png),
+                image::ImageOutputFormat::Png,
+            )
+            .expect("encode png");
+        let data = Arc::new(png);
+        let page = PdfTextPage {
+            width: 3.0,
+            height: 1.0,
+            lines: vec![],
+        };
+        let ctx = egui::Context::default();
+        let mut textures = HashMap::new();
+        let mut select = None;
+        let mut found = None;
+        let mut deselected = false;
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            crate::reader_theme::apply_reader_theme(
+                ui,
+                sepiola::reader::ReaderTheme::Night,
+                None,
+                None,
+            );
+            pdf_page_block(
+                ui,
+                0,
+                PdfPageView {
+                    data: Some(data.clone()),
+                    dims: Some((3, 1)),
+                    page_aspect: None,
+                    aspect: 1.0 / 3.0,
+                },
+                1.0,
+                &mut textures,
+                Some(&page),
+                &mut select,
+                &mut found,
+                &mut deselected,
+                &[],
+                &mut None,
+            );
+        });
+        // 从纹理上传的像素验证着色结果。
+        let page_tex = textures[&(0, 0)]
+            .as_ref()
+            .expect("page texture")
+            .id();
+        let mut set = std::mem::take(&mut output.textures_delta.set);
+        let delta = set
+            .remove(&page_tex)
+            .and_then(|mut deltas| deltas.pop())
+            .expect("page texture uploaded");
+        let egui::ImageData::Color(color) = delta.image else {
+            panic!("expected color texture");
+        };
+        let pixels = &color.pixels;
+        // 白→Night 背景 [20,22,26]，黑→Night 文字 [201,205,212]，红不变。
+        assert_eq!(pixels[0].to_array(), [20, 22, 26, 255]);
+        assert_eq!(pixels[1].to_array(), [201, 205, 212, 255]);
+        assert_eq!(pixels[2].to_array(), [255, 0, 0, 255]);
+    }
 
     fn heights(entries: &[(usize, f32)]) -> HashMap<usize, f32> {
         entries.iter().copied().collect()
@@ -2775,6 +3012,7 @@ mod tests {
                     &mut found,
                     &mut deselected,
                     &toolbar_button_rects,
+                    &mut None,
                 );
                 page_geometry = (page_origin, page_width / page.width);
                 selected_text = found.map(|selection: Selection| selection.text);

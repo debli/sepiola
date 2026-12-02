@@ -222,6 +222,8 @@ impl SepiolaApp {
         };
         let mut open = true;
         let mut changed = false;
+        // 配色变化会让已缓存的 PDF 页位图纹理过期（灰度重映射结果不同）。
+        let mut colors_changed = false;
         let mut close = false;
         egui::Window::new("阅读设置")
             .open(&mut open)
@@ -252,6 +254,7 @@ impl SepiolaApp {
                         if theme != self.library.reader.theme {
                             self.library.reader.theme = theme;
                             changed = true;
+                            colors_changed = true;
                         }
                         ui.end_row();
 
@@ -444,6 +447,7 @@ impl SepiolaApp {
                             if ui.color_edit_button_srgb(&mut background).changed() {
                                 self.library.reader.background = Some(background);
                                 changed = true;
+                                colors_changed = true;
                             }
                             let [r, g, b, _] = current_text.to_array();
                             let mut text_color =
@@ -451,6 +455,7 @@ impl SepiolaApp {
                             if ui.color_edit_button_srgb(&mut text_color).changed() {
                                 self.library.reader.text_color = Some(text_color);
                                 changed = true;
+                                colors_changed = true;
                             }
                             ui.label("文字色");
                         });
@@ -481,6 +486,7 @@ impl SepiolaApp {
                                 if response.clicked() {
                                     self.library.reader.background = Some(swatch);
                                     changed = true;
+                                    colors_changed = true;
                                 }
                                 response.on_hover_text(name);
                             }
@@ -529,11 +535,16 @@ impl SepiolaApp {
                         self.library.reader.background = None;
                         self.library.reader.text_color = None;
                         changed = true;
+                        colors_changed = true;
                     }
                     ui.weak("设置会自动保存");
                 });
             });
 
+        if colors_changed {
+            // 重新解码可见页，应用新的主题配色。
+            self.library.reader.image_textures.clear();
+        }
         if changed {
             ctx.request_repaint();
             self.save_reader_position();

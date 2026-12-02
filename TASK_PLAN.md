@@ -806,3 +806,46 @@
    - 验收：新增/编辑/删除卡片并重启后仍在；评分后到期时间与历史正确，角标与横幅随复习实时更新；搜索、过滤与统计可用；配置 AI 后可对单卡出题并本地判分，造句可得到修改稿与问题列表；未配置 AI 时相关按钮禁用；`cargo test --lib notebook::`、`cargo test -p sepiola-gui` 通过。
 
 **风险与开放问题**：AI 输出为自由文本，需 JSON 容错加一次重试，仍失败时展示原文供复制；复习时间依赖系统时钟，记录 UTC，检测到回拨只提示、不自动改期；系统级通知（`notify-rust`）会新增依赖且各平台权限不一致，先用应用内角标/横幅，暂不引入；卡片量过大或需多设备同步时再迁移到 SQLite/服务端。
+
+---
+
+## M48：PDF 目录提取、选区修复与主题支持
+
+**背景**：PDF 阅读模式此前不支持目录跳转（只能按页分章），选区功能在某次重构后失效，且 PDF 页面不跟随主题配色（始终白底黑字）。目标：从 PDF 提取章节目录（书签/印刷目录/标题识别三级兜底），修复选区，让 PDF 页面像普通书籍一样跟随主题配色。
+
+**方案**：
+
+1. PDF 目录提取（`src/reader/pdf.rs`）
+   - **书签提取**（`extract_outline`）：用 `lopdf` 直接遍历 `/Outlines` 的 `/First`/`/Next` 链，支持 `/Dest`（数组/命名目标/字符串）与 `/A GoTo /D` 动作；命名目标通过 `/Names`→`/Dests` 名称树解析；递归深度 16、兄弟数 20000 上限防恶意 PDF。
+   - **印刷目录页解析**（`parse_printed_toc`）：当书签为空时，识别目录页（引导点行或标题+页码），按标题首次出现校准 PDF 页码偏移。
+   - **标题识别兜底**（`detect_outline` + `collect_heading_candidates`）：按字号/模式（第X章/Chapter N/编号 3.2/前言摘要等）收集候选标题；**序号单独成行时并回标题**（如 `1.1` 在上、标题在下 → 合并为 `1.1 Relational Systems` 并按编号给出层级，保证目录缩进正确）。
+   - 过滤：目录页（引导点行、单页候选>8）、页眉（高频重复）、纯页码/装饰行、续行（逗号结尾）、页眉残段（`Section 4.3.`）。
+   - `BookDocument` 新增 `toc: Vec<TocEntry>`（`{ title, chapter, level }`），GUI 目录抽屉按 `level` 缩进渲染。
+
+2. PDF 选区修复
+   - **根因**：`push_line` 算好了行矩形却忘了写回 `line.rect`，导致真实解析出的每一行矩形都是 `(0,0,0,0)`，命中测试永远落空。
+   - 修复：`push_line` 末尾加 `line.rect = rect;`。
+   - 端到端回归测试 `real_pdf_worker_delivers_text_layer`：用真实 PDF 走完整 worker 流程，滚到第 15 页、模拟拖拽，断言产生选区。
+
+3. PDF 主题支持
+   - **思路**：在纹理解码阶段对 PDF 位图进行灰度重映射——白色背景映射到主题背景色，黑色文字映射到主题文字色，彩色像素（插图/图片）保持原样。
+   - **实现**：
+     - `tint_gray_pixels`：对通道差 ≤ 24 的近灰度像素按亮度线性插值到 `[文字色, 背景色]`，保留抗锯齿过渡；彩色像素（通道差 > 24）原样保留。
+     - `decode_texture` / `pdf_page_texture`：新增 `tint: Option<(Color32, Color32)>` 参数，在创建 `ColorImage` 前应用重映射。
+     - `pdf_page_block`：从 `ui.visuals().override_text_color`（`apply_reader_theme` 设置的文字色）和 `panel_fill`（主题背景）计算 tint 传入。
+     - `reader_settings_window`：新增 `colors_changed` 标记，主题/背景色/文字色/调色板/重置任一变化时清空 `image_textures`，强制下一帧按新配色重新解码。
+     - **深色主题选区反色**：位图文字是浅色，半透明选区底色会把文字一起压暗（位图无法像 TextEdit 那样自动把选中文字换成反色）。最初尝试按字符矩形用阅读器字体反色重绘选中字符，但字体度量不同导致**字号偏大、基线错位**；最终改为**像素级反相**：拖选期间缓存该页原始（未着色）位图（`ReaderState.pdf_select_raw`），对每个选区 run 裁剪出对应像素矩形，用 `invert_crop` 把白底→`selection.bg_fill`、黑字→`selection.stroke.color`（彩色像素保留），作为 NEAREST 纹理贴回原位。字形与大小和页面渲染完全一致，多行选区按 `pdf_sel_{page}_{run}` 命名避免纹理互相覆盖；浅色主题保持原半透明叠加，无选区时释放原始位图缓存。
+   - **测试**：
+     - `tint_maps_gray_pixels_to_theme_colors`：纯函数单元测试，白→背景、黑→文字、红不变。
+     - `pdf_page_texture_follows_reader_theme`：集成测试，应用 Night 主题后通过 `textures_delta` 验证纹理像素确实被重映射。
+
+**验收**：
+- PDF 目录提取：无书签时从印刷目录页或标题识别生成目录，目录抽屉按层级缩进，点击跳转正确。
+- PDF 选区：拖拽选中文字弹出工具条（复制/分享/词典可用），切换主题后选区仍可读。
+- PDF 主题：切换到夜间/护眼/自定义配色时，PDF 页面跟随主题色，彩色插图不受影响；深色主题下选中文字颜色反转、清晰可读。
+- `cargo test --lib` 239 项通过，`cargo test -p sepiola-gui` 55 项通过。
+
+**风险与开放问题**：
+- 标题识别对跨行标题（如 `6 Transactions: Concurrency Control` + `and Recovery`）仍会拆成两条；同列分栏的编号标题（如 `3.1 Shared Memory` 编号与标题分列）未识别（字号低于阈值）。
+- 灰度重映射对纯黑白扫描件效果最佳；彩色插图保持原样，但灰度插图会被着色（可接受）。
+- 主题切换时清空纹理缓存会触发重新解码（约几毫秒/页），用户无感知。
